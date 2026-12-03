@@ -12,6 +12,26 @@ import { readFileSync } from "node:fs";
 import * as helpers from "./lib/helpers.mjs";
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const SIGNAL_CLEANUP_TIMEOUT_MS = 3000;
+let stopping = false;
+
+async function onSignal(exitCode) {
+  if (stopping) return;
+  stopping = true;
+  let timer;
+  try {
+    await Promise.race([
+      helpers.__autoCleanup(),
+      new Promise((resolve) => { timer = setTimeout(resolve, SIGNAL_CLEANUP_TIMEOUT_MS); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    process.exit(exitCode);
+  }
+}
+
+process.on("SIGINT", () => void onSignal(130));
+process.on("SIGTERM", () => void onSignal(143));
 
 async function main() {
   let code = "";
@@ -41,6 +61,7 @@ async function main() {
 }
 
 main().catch((err) => {
+  if (stopping) return;
   console.error("[zen-browser]", err?.stack || err?.message || err);
   process.exit(1);
 });

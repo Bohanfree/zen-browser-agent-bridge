@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // uninstall_mac.mjs - Lossless 1-click rollback for Zen Agent Bridge (Route B) on macOS
 
-import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, rmSync, rmdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 
 const MANIFEST_NAME = ".zen-browser-patch-manifest.json";
 const DEFAULT_BRIDGE_FILES = [
@@ -53,7 +53,7 @@ function findZenResourcesDir() {
 function pruneEmptyDirs(dir, stopAt) {
   let cur = resolve(dir);
   const root = resolve(stopAt);
-  while (cur.startsWith(root)) {
+  while (cur === root || cur.startsWith(root + sep)) {
     if (!existsSync(cur)) break;
     if (readdirSync(cur).length > 0) break;
     rmdirSync(cur);
@@ -63,22 +63,27 @@ function pruneEmptyDirs(dir, stopAt) {
 }
 
 function removeOwnedTree(dstRoot, fallbackFiles) {
-  if (!existsSync(dstRoot)) return;
+  if (!lstatSync(dstRoot, { throwIfNoEntry: false })?.isDirectory()) return;
   let files = fallbackFiles;
   const manifestPath = join(dstRoot, MANIFEST_NAME);
-  if (existsSync(manifestPath)) {
+  if (lstatSync(manifestPath, { throwIfNoEntry: false })?.isFile()) {
     try {
       const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
-      if (Array.isArray(parsed?.files) && parsed.files.length > 0) {
+      if (parsed?.ownedBy === "zen-browser-patch" && Array.isArray(parsed.files) && parsed.files.length > 0) {
         files = parsed.files;
       }
     } catch (_) {}
   }
   const rootResolved = resolve(dstRoot);
+  const rootReal = realpathSync(rootResolved);
   for (const rel of files) {
+    if (typeof rel !== "string") continue;
     const target = resolve(dstRoot, rel);
-    if (!target.startsWith(rootResolved + "/") && target !== rootResolved) continue;
-    if (existsSync(target)) {
+    if (!target.startsWith(rootResolved + sep)) continue;
+    const stat = lstatSync(target, { throwIfNoEntry: false });
+    if (stat?.isFile() || stat?.isSymbolicLink()) {
+      const parentReal = realpathSync(dirname(target));
+      if (parentReal !== rootReal && !parentReal.startsWith(rootReal + sep)) continue;
       rmSync(target, { force: true });
       console.log("Removed:", target);
       pruneEmptyDirs(dirname(target), dstRoot);

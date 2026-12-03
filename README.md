@@ -2,13 +2,13 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A **lossless, local privileged AI automation & tab-organization bridge** for **[Zen Browser](https://zen-browser.app/)** (Firefox / Gecko), tested on **Zen `1.24.3b` / Gecko `160.0.1`** on both Windows and macOS.
+A **local privileged AI automation & tab-organization bridge** for **[Zen Browser](https://zen-browser.app/)** (Firefox / Gecko). This release is **1.2.0**.
 
 - **Zero binary patching**: Never modifies `zen.exe`, `Zen.app` binaries, or `omni.ja`.
 - **Zero WebDriver fingerprint**: No `--remote-debugging-port`, no Marionette/Remote Agent, `navigator.webdriver === false`.
 - **Native Zen integration**: Ephemeral background `🤖 Agent` Workspaces (never steals your active workspace), native `<zen-folder>` & `<tab-group>` organization, cross-workspace tab/folder moves, pinning, and memory unloading.
-- **Token-saving viewport snapshots**: Fission-native `JSWindowActor` scans only the current viewport (including Shadow DOM and cross-origin iframes) with compact `@ref` tags and true `event.isTrusted === true` Gecko input events.
-- **Human-in-the-loop takeover pill**: Floating bottom-right status pill lets you click **Take Over (`接管`)** at any time to immediately block all agent mutations until you hand control back.
+- **Token-saving viewport snapshots**: Fission-native `JSWindowActor` scans the viewport by default, including Shadow DOM and visible cross-origin iframes. Frame refs like `@f1_3` address the frame that supplied them; rescan after navigation or a stale-ref error.
+- **Human-in-the-loop takeover pill**: Click **Take Over (`接管`)** to block new mutations, eval, expression waits and foreground tab switches. Read-only RPCs remain available. Only **Hand back (`交还 Agent`)** in the UI releases a UI-initiated lock; the pill cannot be dismissed while paused.
 - **Ready-to-use Agent Skill**: Ships with `skill/` (`SKILL.md`, single-script heredoc `runner.mjs`, ergonomic `helpers.mjs`, plus Phi-compatible `TabGroup` adapters) and installs cleanly into `.agents`, `.codex`, `.claude`, `.pi`, and `.gemini/antigravity` skill directories.
 
 ---
@@ -19,13 +19,13 @@ A **lossless, local privileged AI automation & tab-organization bridge** for **[
    - Maps `resource://zen-agent/` and registers a Fission-native `JSWindowActor` (`ZenAgentParent` / `ZenAgentChild`) at `final-ui-startup`.
 2. **Local Authenticated JSON-RPC Server (`bridge/zen-agent/ZenAgentServer.sys.mjs`)**
    - Uses Gecko's built-in `httpd.sys.mjs` on `127.0.0.1:19222` (falls back to an ephemeral port if occupied).
-   - Generates a fresh 32-byte random Bearer token on every browser launch and writes it (`0600`) to `~/.zen-agent-bridge/bridge.json`.
+   - Generates a fresh 32-byte random Bearer token on each launch and publishes `~/.zen-agent-bridge/bridge.json` atomically. File mode is `0600` on POSIX; Windows inherits the directory's NTFS ACL. Keep the profile directory private.
    - Handles headless/monitor-off startup cleanly via idempotent `gBrowserInit._delayedStartup()`.
 3. **Content Process Actor (`bridge/zen-agent/ZenAgentChild.sys.mjs`)**
    - Runs directly inside each content process for Shadow DOM, same-origin iframes, and cross-origin OOPIFs.
-   - Provides `viewportSnapshot()`, `observe()`, `readerArticle()`, compositor screenshots (`Capture.sys.mjs`), and native `isTrusted: true` events (`Event.sys.mjs`) without grabbing the OS physical mouse cursor.
+   - Provides `viewportSnapshot()`, `observe()`, `readerArticle()` and compositor screenshots. Native mouse and key synthesis produces trusted Gecko events without moving the physical pointer. `fill` can also dispatch DOM `input`/`change` events, which are untrusted.
 4. **Agent Skill (`skill/`)**
-   - Single-process heredoc batch runner (`scripts/runner.mjs`) that preloads all helpers globally and automatically cleans up bridge-created ephemeral workspaces on exit (while never auto-deleting pre-existing user workspaces).
+   - The heredoc runner releases its workspace lease on exit, including `SIGINT` and `SIGTERM`. Shared temporary workspaces stay open until the last lease is released or expires. Matching runner RPCs renew only that runner's unexpired leases. The default idle TTL is 120 seconds; `keepWorkspace()` preserves the workspace when the lease is released.
 
 ---
 
@@ -51,7 +51,9 @@ node install_mac.mjs
 # node install_mac.mjs --zen-dir "/Applications/Zen.app"
 ```
 
-Restart Zen Browser after installing. Verify the bridge is live:
+Upgrade the browser bridge and skill together, then restart Zen. The installers stop on conflicting AutoConfig prefs. On macOS, added app-bundle resources can affect signature verification and Gatekeeper.
+
+Verify the bridge is live and reports `bridgeVersion: "1.2.0"` (use the current port from `bridge.json` if it differs):
 ```bash
 curl http://127.0.0.1:19222/health
 ```
@@ -106,11 +108,14 @@ EOF
 - **Phi-compatible Adapters**: `listTabGroups({ space })`, `createTabGroup(tabIds, { title, color, space })`, `updateTabGroup`, `addTabsToGroup`, `removeTabsFromGroup`, `ungroupTabGroup`, `closeTabGroup`
 - **Reading & Interaction**: `viewportSnapshot()`, `observe()`, `readerArticle()`, `pageInfo()`, `click()`, `hover()`, `fill()`, `press()`, `type()`, `scroll()`, `navigate()`, `back()`, `forward()`, `reload()`, `waitFor()`, `evalInPage()`, `screenshot()`, `setOwnership('user' | 'agent')`, `hidePill()`
 
+- `color` applies only to `kind: 'tab-group'`. `press('Enter', { target: '@f1_3' })` and `type('text', { target: '@f1_3' })` route to the referenced frame.
+- Use `waitFor({ selector: '#ready', timeoutMs: 5000 })` or `waitFor({ expr: 'Boolean(window.ready)', timeoutMs: 5000 })`. Eval's `timeoutMs` bounds asynchronous results; it does not interrupt synchronous page JS.
+
 ---
 
 ## Security & Safety Boundaries
 
-- Listens strictly on loopback (`127.0.0.1`) with a per-launch 256-bit Bearer token stored at `~/.zen-agent-bridge/bridge.json` (`0600`).
+- `/rpc` requires a loopback `Host` and valid token, rejects `Origin`, and limits JSON request bodies to 16 MiB. `openTab` and `navigate` accept only `http:`, `https:` or `about:blank`.
 - **Pre-existing user workspaces** are never auto-deleted by ephemeral cleanup (only workspaces created by the bridge are eligible).
 - **Zen Essentials** are protected by default during tab/folder moves and unpinning unless the caller explicitly opts in with `{ includeEssentials: true }`.
 - **CAPTCHA / Login boundary**: When a page presents a CAPTCHA or login gate, hand control to the user (`setOwnership('user')`) via the takeover pill; never attempt to solve or bypass anti-bot gates.
@@ -132,6 +137,10 @@ node uninstall_mac.mjs
 ```
 
 ---
+
+## Checks
+
+Run `npm run check` and `npm test` on macOS or Linux for the full suite, including POSIX signal delivery. The tests use Gecko API doubles and isolated Node subprocesses; the installed Zen application is not used.
 
 ## License
 

@@ -2,12 +2,12 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-针对 **[Zen Browser](https://zen-browser.app/)（Firefox / Gecko 内核，实测 `1.24.3b` / Gecko `160.0.1`）** 的无损本地 AI 操控与标签整理补丁：
+面向 **[Zen Browser](https://zen-browser.app/)（Firefox / Gecko 内核）** 的本地 AI 操控与标签整理补丁，当前版本 **1.2.0**：
 - **不修改原程序文件**：不改动 `zen.exe`、`Zen.app` 二进制或 `omni.ja`。
 - **零 WebDriver 指纹**：不需要 `--remote-debugging-port`、不启用 Remote Agent，`navigator.webdriver` 保持 `false`。
 - **原生 Zen 集成**：支持静默后台不抢屏的 `🤖 Agent` 临时工作区（退出自动清理且绝不误删用户原有空间）、原生 `<zen-folder>` 侧栏文件夹与嵌套子文件夹、常规 `<tab-group>`、跨工作区静默搬运、置顶/取消置顶与休眠释放内存（`explicitUnloadTabs`）。
-- **省 Token 视口快照 + 真原生输入**：基于 Fission `JSWindowActor`，仅扫描当前视口（支持 Shadow DOM 与跨域 iframe），派发 `event.isTrusted === true` 原生键鼠事件，不抢占物理鼠标。
-- **人工接管胶囊**：浏览器右下角悬浮磨砂状态胶囊，随时点击「接管」立即拦截所有写操作，点击「交还 Agent」恢复。
+- **省 Token 视口快照 + 原生输入**：默认扫描视口内的 Shadow DOM 与可见 iframe。`@f1_3` 只路由到其来源帧；导航或引用失效后重新扫描。Gecko 合成的键鼠事件是 `isTrusted === true`；`fill` 显式派发的 DOM `input`、`change` 事件是 `false`。
+- **人工接管胶囊**：点击「接管」后，新的写操作、脚本执行、表达式等待和前台切页会被拦截，只读操作仍可使用。胶囊不能关闭，也不能通过 RPC 解锁；必须点击「交还 Agent」。
 - **开箱即用 Agent Skill**：内置 `skill/`（`SKILL.md`、`runner.mjs`、`helpers.mjs` 及 Phi 兼容适配层），一键安装自动同步至 `.agents`、`.codex`、`.claude`、`.pi`、`.gemini/antigravity` 5 端目录。
 
 ---
@@ -16,7 +16,8 @@
 
 1. **AutoConfig 特权引导**：向 Zen 安装目录写入 `defaults/pref/zen-agent-prefs.js`、`zen-agent-config.js` 和 `zen-agent/*.sys.mjs`（零覆盖原有文件）。
 2. **本地鉴权 JSON-RPC 服务 (`ZenAgentServer.sys.mjs`)**：
-   - 使用 Gecko 内置 `httpd.sys.mjs` 仅监听 `127.0.0.1:19222`（冲突自动退回随机空闲端口），每次启动生成 32 字节随机 Bearer Token 写入 `~/.zen-agent-bridge/bridge.json`（权限 `0600`）。
+   - Gecko 内置 `httpd.sys.mjs` 监听回环地址，默认端口 `19222`，冲突时选择空闲端口。启动时原子写入私有凭据 `~/.zen-agent-bridge/bridge.json`；POSIX 文件权限为 `0600`，Windows 继承目录的 NTFS ACL，请保持目录私有。
+   - `/rpc` 只接受回环 `Host` 和有效 Token，拒绝任何 `Origin` 头，请求体上限 16 MiB。`openTab` 和 `navigate` 仅接受 `http:`、`https:` 和 `about:blank`。
    - 自动通过 `gBrowserInit._delayedStartup()` 处理息屏/遮挡启动时的初始化唤醒。
 3. **内容进程 Actor (`ZenAgentParent/Child.sys.mjs`)**：
    - 内置 `viewportSnapshot()` 视口紧凑扫描（含 `display: contents` 与文本 `Range` 视口判定修复）+ `readerArticle()` 正文抽取。
@@ -46,7 +47,9 @@ node install_mac.mjs
 # node install_mac.mjs --zen-dir "/Applications/Zen.app"
 ```
 
-安装完成后重启 Zen Browser，确认桥接已就绪：
+升级时同时重装浏览器桥接和 Skill，再重启 Zen。安装器发现已有 AutoConfig 配置冲突时会停止；macOS 应用包中新增文件可能影响签名校验与 Gatekeeper。
+
+确认 `/health` 显示 `bridgeVersion: "1.2.0"`，如端口变化，使用 `bridge.json` 记录的端口：
 ```bash
 curl http://127.0.0.1:19222/health
 ```
@@ -91,6 +94,9 @@ console.log({ workspaces: workspaces.length, tabs: tabs.length, folders: folders
 EOF
 ```
 
+- 临时工作区按 Runner 维护租约，正常退出或收到 `SIGINT` / `SIGTERM` 时释放；最后一份租约释放或过期后才清理。默认空闲期限 120 秒；当前 Runner 的 RPC 只续自己的有效租约。`keepWorkspace()` 可保留工作区，已有用户工作区不纳入自动清理。
+- `color` 仅用于 `kind: 'tab-group'`。使用 `waitFor({ selector: '#ready', timeoutMs: 5000 })` 或 `waitFor({ expr: 'Boolean(window.ready)', timeoutMs: 5000 })`；表达式等待受接管锁约束。
+
 ---
 
 ## 四、一键按清单无损回滚 / 卸载
@@ -108,6 +114,10 @@ node uninstall_mac.mjs
 ```
 
 ---
+
+## 自动化检查
+
+在 macOS 或 Linux 运行 `npm run check` 和 `npm test`，完整验证包括 POSIX 信号退出。测试使用 Gecko API 替身和隔离的 Node 子进程，不启动或修改已安装的 Zen。
 
 ## 开源协议
 

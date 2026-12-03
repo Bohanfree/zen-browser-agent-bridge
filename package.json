@@ -1,6 +1,6 @@
 {
   "name": "zen-browser-agent-bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Lossless local privileged AI automation & tab/folder organization bridge for Zen Browser (Firefox/Gecko), with zero navigator.webdriver and native Zen Workspace & Folder integration.",
   "author": "Bohanfree",
   "type": "module",
@@ -21,7 +21,8 @@
     "install:mac": "node install_mac.mjs",
     "uninstall:win": "node uninstall_win.mjs",
     "uninstall:mac": "node uninstall_mac.mjs",
-    "check": "node --check bridge/zen-agent/ZenAgentServer.sys.mjs && node --check bridge/zen-agent/ZenAgentChild.sys.mjs && node --check bridge/zen-agent/ZenAgentParent.sys.mjs && node --check skill/scripts/runner.mjs && node --check skill/scripts/lib/helpers.mjs && node --check install_win.mjs && node --check install_mac.mjs && node --check uninstall_win.mjs && node --check uninstall_mac.mjs"
+    "check": "node --check bridge/zen-agent/ZenAgentServer.sys.mjs && node --check bridge/zen-agent/ZenAgentChild.sys.mjs && node --check bridge/zen-agent/ZenAgentParent.sys.mjs && node --check skill/scripts/runner.mjs && node --check skill/scripts/lib/helpers.mjs && node --check install-checks.mjs && node --check install_win.mjs && node --check install_mac.mjs && node --check uninstall_win.mjs && node --check uninstall_mac.mjs",
+    "test": "node --test test/bridge.test.mjs test/client.test.mjs test/install.test.mjs"
   },
   "keywords": [
     "zen-browser",

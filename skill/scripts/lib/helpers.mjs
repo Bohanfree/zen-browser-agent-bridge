@@ -4,15 +4,20 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
+import { randomUUID } from "node:crypto";
 
 const BRIDGE_FILE = join(homedir(), ".zen-agent-bridge", "bridge.json");
+const CLIENT_ID = randomUUID();
+const WS_ICON_PREFIX = /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]|\s)+/u;
 
 const state = {
   conn: null,
   tabId: null,
   prevSnapshot: new Map(), // tabId -> { url, body }
-  origWorkspaceId: null,
+  workspaceId: null,
   ephemeralWorkspaceIds: new Set(),
+  pendingWorkspaceEntries: new Set(),
+  cleanup: null,
   keepWorkspaceOpen: false,
   openedTabIds: new Set(),
   tabWorkspaces: new Map(), // tabId -> workspaceId
@@ -24,6 +29,7 @@ function clearTabStateForWorkspace(wsId) {
     if (w === wsId) {
       state.tabWorkspaces.delete(tid);
       state.openedTabIds.delete(tid);
+      state.prevSnapshot.delete(tid);
       if (state.tabId === tid) state.tabId = null;
     }
   }
@@ -42,7 +48,7 @@ export function readBridgeInfo() {
   return info;
 }
 
-async function rpc(method, params = {}, timeoutMs = 45000, _retried401 = false) {
+async function rpc(method, params = {}, timeoutMs = 45000, retried = false) {
   const conn = state.conn || (state.conn = readBridgeInfo());
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -53,17 +59,20 @@ async function rpc(method, params = {}, timeoutMs = 45000, _retried401 = false) 
         "Content-Type": "application/json",
         Authorization: `Bearer ${conn.token}`,
       },
-      body: JSON.stringify({ method, params }),
+      body: JSON.stringify({ method, params: { ...params, clientId: CLIENT_ID, leaseWorkspaceId: state.workspaceId } }),
       signal: controller.signal,
     });
     if (res.status === 401) {
-      if (!_retried401) {
-        // Zen may have restarted with a new token; re-read bridge.json once
-        state.conn = readBridgeInfo();
+      if (!retried) {
+        state.conn = null;
         return await rpc(method, params, timeoutMs, true);
       }
       state.conn = null;
       throw new Error("Zen Agent Bridge authentication failed (HTTP 401) after refreshing bridge.json");
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(`RPC ${method} failed (HTTP ${res.status})${data?.error ? ": " + data.error : ""}`);
     }
     const data = await res.json();
     if (!data.ok) {
@@ -75,6 +84,7 @@ async function rpc(method, params = {}, timeoutMs = 45000, _retried401 = false) 
   } catch (err) {
     if (err?.code === "ECONNREFUSED" || err?.cause?.code === "ECONNREFUSED") {
       state.conn = null;
+      if (!retried) return await rpc(method, params, timeoutMs, true);
       throw new Error(
         `Cannot connect to Zen Agent Bridge on port ${conn.port}. Is Zen Browser open?`
       );
@@ -104,63 +114,43 @@ export async function listWorkspaces() {
 }
 
 export async function enterWorkspace(nameOrOpts = "Agent", opts = {}) {
+  if (state.cleanup) throw new Error("Runner workspace cleanup has already started");
   const raw =
     typeof nameOrOpts === "string"
       ? { name: nameOrOpts, ...opts }
       : { name: "Agent", ...nameOrOpts };
-  const cleanName = String(raw.name || "Agent").replace(/^[\p{Emoji}\s]+/u, "").trim() || "Agent";
+  const cleanName = String(raw.name || "Agent").replace(WS_ICON_PREFIX, "").trim() || "Agent";
   const autoClose = raw.autoClose !== false;
-  if (!state.origWorkspaceId) {
-    try {
-      const ws = await rpc("workspace.list");
-      state.origWorkspaceId = ws?.activeUuid || null;
-    } catch (_) {}
-  }
-  const res = await rpc("workspace.enter", {
+  const entry = rpc("workspace.enter", {
     ...raw,
     name: cleanName,
     icon: raw.icon ?? "🤖",
     ephemeral: autoClose,
+  }).then((res) => {
+    if (res?.workspaceId) {
+      state.workspaceId = res.workspaceId;
+      if (res.ephemeral) state.ephemeralWorkspaceIds.add(res.workspaceId);
+    }
+    return res;
   });
-  // Only track for auto-cleanup when the bridge created/owns this workspace
-  if (autoClose && res?.workspaceId && (res.created || res.owned || res.ephemeral)) {
-    state.ephemeralWorkspaceIds.add(res.workspaceId);
+  state.pendingWorkspaceEntries.add(entry);
+  try {
+    return await entry;
+  } finally {
+    state.pendingWorkspaceEntries.delete(entry);
   }
-  return res;
 }
 
 export function keepWorkspace() {
   state.keepWorkspaceOpen = true;
 }
 
-async function completeSingleWorkspace(targetId, keep) {
-  try {
-    const res = await rpc("workspace.complete", { workspaceId: targetId, keepWorkspace: keep });
-    state.ephemeralWorkspaceIds.delete(targetId);
-    if (res?.removed) {
-      clearTabStateForWorkspace(targetId);
-    }
-    return res;
-  } catch (err) {
-    // Fallback for older running Zen instances: ALWAYS switch workspace BEFORE removing!
-    if (!String(err?.message || err).includes("Unknown RPC method")) throw err;
-    const wsInfo = await rpc("workspace.list");
-    const all = wsInfo?.workspaces || [];
-    const restore =
-      (state.origWorkspaceId && all.find((w) => w.uuid === state.origWorkspaceId && w.uuid !== targetId)) ||
-      all.find((w) => w.uuid !== targetId);
-    if (restore) {
-      await rpc("workspace.switch", { uuid: restore.uuid });
-      await sleep(200);
-    }
-    if (!keep && all.length > 1) {
-      await rpc("workspace.remove", { uuid: targetId });
-      clearTabStateForWorkspace(targetId);
-    }
-    state.ephemeralWorkspaceIds.delete(targetId);
-    try { await rpc("ui.hidePill"); } catch (_) {}
-    return { ok: true, removed: !keep && all.length > 1, removedUuid: !keep && all.length > 1 ? targetId : null, fallback: true };
-  }
+async function completeSingleWorkspace(targetId, keep, timeoutMs) {
+  const res = await rpc("workspace.complete", { workspaceId: targetId, keepWorkspace: keep }, timeoutMs);
+  state.ephemeralWorkspaceIds.delete(targetId);
+  if (state.workspaceId === targetId) state.workspaceId = null;
+  if (res?.removed) clearTabStateForWorkspace(targetId);
+  return res;
 }
 
 export async function complete({ workspaceId = null, keepWorkspace: keep = false } = {}) {
@@ -187,20 +177,14 @@ export async function complete({ workspaceId = null, keepWorkspace: keep = false
   };
 }
 
-export async function __autoCleanup() {
-  if (state.keepWorkspaceOpen || state.ephemeralWorkspaceIds.size === 0) {
-    return;
-  }
-  try {
-    const st = await rpc("status", {});
-    if (st?.ownership === "user") {
-      // User took control via pill; never yank away their workspace
-      return;
-    }
-  } catch (_) {}
-  try {
-    await complete();
-  } catch (_) {}
+export function __autoCleanup() {
+  state.cleanup ||= (async () => {
+    await Promise.allSettled(state.pendingWorkspaceEntries);
+    await Promise.allSettled(Array.from(state.ephemeralWorkspaceIds).reverse().map(
+      (wsId) => completeSingleWorkspace(wsId, state.keepWorkspaceOpen, 2000)
+    ));
+  })();
+  return state.cleanup;
 }
 
 export async function switchWorkspace(nameOrUuid) {
@@ -217,6 +201,7 @@ export async function removeWorkspace(nameOrUuid) {
   const res = await rpc("workspace.remove", params);
   if (res?.removed && res.removedUuid) {
     state.ephemeralWorkspaceIds.delete(res.removedUuid);
+    if (state.workspaceId === res.removedUuid) state.workspaceId = null;
     clearTabStateForWorkspace(res.removedUuid);
   }
   return res;
@@ -227,7 +212,7 @@ export async function listTabs(opts = {}) {
 }
 
 export async function openTab(url, opts = {}) {
-  const res = await rpc("tab.open", { url, ...opts });
+  const res = await rpc("tab.open", { workspaceId: state.workspaceId, url, ...opts });
   if (res?.tabId != null) {
     state.tabId = res.tabId;
     state.openedTabIds.add(res.tabId);
@@ -237,6 +222,7 @@ export async function openTab(url, opts = {}) {
 }
 
 export async function selectTab(tabId, opts = {}) {
+  if (tabId == null) tabId = state.tabId;
   const res = await rpc("tab.select", { tabId, ...opts });
   if (res?.tabId != null) {
     state.tabId = res.tabId;
@@ -245,12 +231,16 @@ export async function selectTab(tabId, opts = {}) {
   return res;
 }
 
-export async function closeTab(tabId = null) {
-  const id = tabId ?? state.tabId;
-  const res = await rpc("tab.close", { tabId: id });
+export async function closeTab(tabId = null, opts = {}) {
+  const rawId = tabId ?? state.tabId;
+  if (rawId == null) throw new Error("closeTab requires a tabId or a selected agent tab");
+  const res = await rpc("tab.close", { ...opts, tabId: rawId });
+  const id = res?.closedTabId ?? Number(rawId);
   if (id != null) {
     state.openedTabIds.delete(id);
     state.tabWorkspaces.delete(id);
+    state.prevSnapshot.delete(id);
+    state.prevSnapshot.delete("__selected__");
     if (id === state.tabId) state.tabId = null;
   }
   return res;
@@ -267,11 +257,13 @@ export async function moveTabsToWorkspace(tabIds, workspaceIdOrName, opts = {}) 
 
 export async function pinTab(tabIds, opts = {}) {
   const ids = Array.isArray(tabIds) ? tabIds : [tabIds ?? state.tabId];
+  if (ids.some((id) => id == null)) throw new Error("pinTab requires a tabId or a selected agent tab");
   return rpc("tab.pin", { tabIds: ids, pinned: true, ...opts });
 }
 
 export async function unpinTab(tabIds, opts = {}) {
   const ids = Array.isArray(tabIds) ? tabIds : [tabIds ?? state.tabId];
+  if (ids.some((id) => id == null)) throw new Error("unpinTab requires a tabId or a selected agent tab");
   return rpc("tab.pin", { tabIds: ids, pinned: false, ...opts });
 }
 
@@ -321,6 +313,7 @@ export async function deleteFolder(folderId) {
       }
     } catch (_) {}
   }
+  if (res?.removed) state.prevSnapshot.clear();
   return res;
 }
 
@@ -375,13 +368,13 @@ export async function updateTabGroup(token, { title, label, color, collapsed } =
 export async function addTabsToGroup(token, tabIds, opts = {}) {
   const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
   const g = await addTabsToFolder(token, ids, opts);
-  return { ...toPhiGroup(g), added: ids.length };
+  return { ...toPhiGroup(g), added: g.addedCount };
 }
 
 export async function removeTabsFromGroup(tabIds, opts = {}) {
   const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
   const res = await removeTabsFromFolder(ids, opts);
-  return { ...res, removed: ids.length };
+  return { ...res, removed: res.removedCount };
 }
 
 export async function ungroupTabGroup(token, opts = {}) {
@@ -515,8 +508,8 @@ export async function press(key, opts = {}) {
   return rpc("page.press", { tabId: state.tabId, key, ...opts });
 }
 
-export async function type(text) {
-  return rpc("page.type", { tabId: state.tabId, text });
+export async function type(text, opts = {}) {
+  return rpc("page.type", { tabId: state.tabId, text, ...opts });
 }
 
 export async function scroll(opts = {}) {
@@ -524,8 +517,8 @@ export async function scroll(opts = {}) {
   return rpc("page.scroll", { tabId: state.tabId, ...params });
 }
 
-export async function evalInPage(expr) {
-  const res = await rpc("page.eval", { tabId: state.tabId, expr });
+export async function evalInPage(expr, opts = {}) {
+  const res = await rpc("page.eval", { tabId: state.tabId, expr, ...opts });
   return res?.value;
 }
 

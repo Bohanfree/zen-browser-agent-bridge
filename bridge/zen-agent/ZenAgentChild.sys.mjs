@@ -3,38 +3,81 @@
 // + same-origin iframe traversal, and true isTrusted:true input via Mozilla Event.sys.mjs.
 
 import { event as wdEvent } from "chrome://remote/content/shared/webdriver/Event.sys.mjs";
+import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 
 const CLICKABLE_ROLE = /^(button|link|tab|menuitem|menuitemcheckbox|menuitemradio|option|checkbox|radio|switch|combobox|listbox|textbox|searchbox|slider|spinbutton|treeitem)$/i;
+const CONTAINER_ROLE = /^(combobox|listbox|menu|tablist|tree|radiogroup)$/i;
 const SKIP_TAG = new Set(["script", "style", "noscript", "template", "svg", "path", "meta", "link", "head"]);
 
 function clean(s) {
   return String(s || "").replace(/\s+/g, " ").trim();
 }
 
-function safeClone(val, depth = 0) {
+export function safeClone(val, depth = 0, state = { remaining: 5000, ancestors: new WeakSet() }) {
+  if (--state.remaining < 0) return "[max-nodes]";
   if (val === null || val === undefined) return val;
   const t = typeof val;
   if (t === "boolean" || t === "number" || t === "string") return val;
   if (t === "bigint") return String(val);
+  if (t !== "object") return `[${t}]`;
+  if (state.ancestors.has(val)) return "[Circular]";
   if (depth > 8) return "[max-depth]";
-  if (Array.isArray(val)) return val.slice(0, 500).map((x) => safeClone(x, depth + 1));
-  if (t === "object") {
-    try {
-      const out = {};
-      const keys = Object.keys(val).slice(0, 200);
-      for (const k of keys) {
-        try {
-          out[k] = safeClone(val[k], depth + 1);
-        } catch (_) {
-          out[k] = "[unreadable]";
-        }
+  state.ancestors.add(val);
+  try {
+    if (Array.isArray(val)) {
+      const out = [];
+      const length = Math.min(val.length, 500);
+      for (let index = 0; index < length && state.remaining > 0; index++) {
+        out.push(safeClone(val[index], depth + 1, state));
       }
+      if (out.length < length) out.push("[max-nodes]");
       return out;
-    } catch (_) {
-      return String(val);
     }
+    const entries = [];
+    for (const key of Object.keys(val).slice(0, 200)) {
+      if (state.remaining <= 0) { entries.push(["[max-nodes]", true]); break; }
+      try {
+        entries.push([key, safeClone(val[key], depth + 1, state)]);
+      } catch (_) {
+        state.remaining--;
+        entries.push([key, "[unreadable]"]);
+      }
+    }
+    return Object.fromEntries(entries);
+  } catch (_) {
+    return "[unreadable]";
+  } finally {
+    state.ancestors.delete(val);
   }
-  return String(val);
+}
+
+function frameOffset(frame) {
+  const rect = frame.getBoundingClientRect();
+  const style = frame.ownerDocument.defaultView.getComputedStyle(frame);
+  return {
+    x: rect.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0),
+    y: rect.top + frame.clientTop + (parseFloat(style.paddingTop) || 0),
+  };
+}
+
+function clickRect(element, win) {
+  const rect = element.getBoundingClientRect();
+  if (rect.width && rect.height || win.getComputedStyle(element).display !== "contents") return rect;
+  for (const child of element.children) {
+    const childRect = clickRect(child, win);
+    if (childRect.width && childRect.height) return childRect;
+  }
+  const range = element.ownerDocument.createRange();
+  range.selectNodeContents(element);
+  return range.getBoundingClientRect();
+}
+
+function sameOriginFrameDocument(frame) {
+  let doc;
+  try { doc = frame.contentDocument; } catch (err) { if (err.name !== "SecurityError") throw err; }
+  const parentPrincipal = frame.ownerDocument?.nodePrincipal;
+  const childPrincipal = doc?.nodePrincipal;
+  return parentPrincipal && childPrincipal && !parentPrincipal.equals(childPrincipal) ? null : doc;
 }
 
 const WD_KEY_CHAR = {
@@ -62,6 +105,7 @@ export class ZenAgentChild extends JSWindowActorChild {
     super();
     this._refs = new Map(); // refKey (string, e.g. "12") -> WeakRef<Element>
     this._refCounter = 0;
+    this._framePrefix = "";
   }
 
   _nextFrame() {
@@ -69,17 +113,18 @@ export class ZenAgentChild extends JSWindowActorChild {
     return new Promise((resolve) => {
       if (!win || win.closed) return resolve();
       if (this.document?.hidden) {
-        win.setTimeout(resolve, 25);
+        setTimeout(resolve, 25);
         return;
       }
       let settled = false;
       const done = () => {
         if (!settled) {
           settled = true;
+          clearTimeout(timer);
           resolve();
         }
       };
-      win.setTimeout(done, 80);
+      const timer = setTimeout(done, 80);
       win.requestAnimationFrame(() => win.requestAnimationFrame(done));
     });
   }
@@ -88,9 +133,12 @@ export class ZenAgentChild extends JSWindowActorChild {
     const doc = this.document;
     if (!doc) throw new Error("No document in frame");
     if (typeof target === "string") {
-      const refMatch = target.match(/^@(?:f\d+_)?(\d+)$/);
+      const refMatch = target.match(/^@(?:(f\d+)_)?(\d+)$/);
       if (refMatch) {
-        const wr = this._refs.get(refMatch[1]);
+        if ((refMatch[1] || "") !== this._framePrefix) {
+          throw new Error(`Frame prefix mismatch for ref: ${target}`);
+        }
+        const wr = this._refs.get(refMatch[2]);
         const el = wr ? wr.deref() : null;
         if (!el || !el.isConnected) {
           throw new Error(`Stale or unknown ref: ${target} (run viewportSnapshot/observe again)`);
@@ -105,21 +153,17 @@ export class ZenAgentChild extends JSWindowActorChild {
   }
 
   _deepQuerySelector(root, selector) {
-    try {
-      const hit = root.querySelector(selector);
-      if (hit) return hit;
-    } catch (_) {}
+    if (!root) return null;
+    const hit = root.querySelector(selector);
+    if (hit) return hit;
     const walk = (node) => {
-      if (!node) return null;
-      const children = node.children || [];
-      for (let i = 0; i < children.length; i++) {
-        const el = children[i];
+      for (const el of node.children || []) {
         if (el.shadowRoot) {
-          try {
-            const h = el.shadowRoot.querySelector(selector);
-            if (h) return h;
-          } catch (_) {}
-          const nested = walk(el.shadowRoot);
+          const nested = this._deepQuerySelector(el.shadowRoot, selector);
+          if (nested) return nested;
+        }
+        if (el.localName === "iframe" || el.localName === "frame") {
+          const nested = this._deepQuerySelector(sameOriginFrameDocument(el), selector);
           if (nested) return nested;
         }
         const deeper = walk(el);
@@ -128,6 +172,30 @@ export class ZenAgentChild extends JSWindowActorChild {
       return null;
     };
     return walk(root);
+  }
+
+  _visibleSubframeIds({ viewportOnly = true, bufferPx = 120 } = {}) {
+    const ids = [];
+    const win = this.contentWindow;
+    const useViewport = viewportOnly !== false && win?.innerWidth >= 50 && win?.innerHeight >= 50;
+    const buffer = Number.isFinite(bufferPx) ? bufferPx : 120;
+    const visit = (root) => {
+      for (const element of root.querySelectorAll("iframe, frame")) {
+        const id = element.browsingContext?.id ?? element.frameLoader?.browsingContext?.id;
+        if (id == null) continue;
+        const rect = element.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) continue;
+        if (useViewport && (rect.right < -buffer || rect.bottom < -buffer ||
+            rect.left > win.innerWidth + buffer || rect.top > win.innerHeight + buffer)) continue;
+        if (element.checkVisibility && !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+        ids.push(id);
+      }
+      for (const element of root.querySelectorAll("*")) {
+        if (element.shadowRoot) visit(element.shadowRoot);
+      }
+    };
+    if (this.document) visit(this.document);
+    return ids;
   }
 
   _getPageInfo() {
@@ -168,7 +236,8 @@ export class ZenAgentChild extends JSWindowActorChild {
     const showHidden = Boolean(opts.showHidden);
     const withRects = Boolean(opts.withRects);
     const maxElements = Number.isFinite(opts.maxElements) ? opts.maxElements : 500;
-    const framePrefix = opts.framePrefix ? String(opts.framePrefix) : "";
+    const framePrefix = opts.framePrefix ?? this._framePrefix;
+    if (framePrefix !== "" && !/^f\d+$/.test(framePrefix)) throw new Error("Invalid scan frame prefix");
 
     let root = doc.body || doc.documentElement;
     if (opts.within) {
@@ -181,6 +250,7 @@ export class ZenAgentChild extends JSWindowActorChild {
       this._refs.clear();
       this._refCounter = 0;
     }
+    this._framePrefix = framePrefix;
 
     const rawVw = win.innerWidth || doc.documentElement?.clientWidth || 0;
     const rawVh = win.innerHeight || doc.documentElement?.clientHeight || 0;
@@ -267,6 +337,10 @@ export class ZenAgentChild extends JSWindowActorChild {
       return clean(el.placeholder || el.title || el.name || "");
     };
 
+    const controlName = (el) => nameOf(el) || clean(el.innerText) ||
+      clean(el.querySelector("img[alt]")?.getAttribute("alt")) ||
+      clean(el.querySelector("svg title")?.textContent);
+
     const out = [];
     const els = [];
     const headings = [];
@@ -339,8 +413,7 @@ export class ZenAgentChild extends JSWindowActorChild {
 
       if (tag === "a") {
         if (!inViewport(el, ox, oy, elWin)) return;
-        const nm = clean(el.innerText) || clean(el.getAttribute("aria-label")) || clean(el.getAttribute("title"));
-        if (compactLoc && !nm) return;
+        const nm = controlName(el) || "(icon link)";
         const ref = record(el, "link", { name: nm, href: el.href || "" }, ox, oy, hiddenNow);
         if (ref) {
           out.push(
@@ -354,8 +427,7 @@ export class ZenAgentChild extends JSWindowActorChild {
 
       if (tag === "button") {
         if (!inViewport(el, ox, oy, elWin)) return;
-        const nm = clean(el.innerText) || clean(el.getAttribute("aria-label")) || clean(el.getAttribute("title"));
-        if (compactLoc && !nm) return;
+        const nm = controlName(el) || "(icon button)";
         const ref = record(el, "button", { name: nm, disabled: el.disabled || undefined }, ox, oy, hiddenNow);
         if (ref) {
           out.push(`[@${ref} button "${nm}"]`);
@@ -411,27 +483,27 @@ export class ZenAgentChild extends JSWindowActorChild {
       }
 
       const role = el.getAttribute("role");
-      if ((role && CLICKABLE_ROLE.test(role)) || el.getAttribute("onclick")) {
-        if (!inViewport(el, ox, oy, elWin)) return;
-        const nm = clean(el.innerText) || clean(el.getAttribute("aria-label")) || clean(el.getAttribute("title"));
-        if (compactLoc && !nm) return;
-        const ref = record(el, role || "control", { name: nm }, ox, oy, hiddenNow);
-        if (ref) {
-          out.push(`[@${ref} ${role || "control"} "${nm}"]`);
+      const containerRole = role && CONTAINER_ROLE.test(role);
+      const hasClick = el.hasAttribute("onclick") || typeof el.onclick === "function";
+      if (containerRole || (role && CLICKABLE_ROLE.test(role)) || hasClick) {
+        if (inViewport(el, ox, oy, elWin)) {
+          const nm = controlName(el) || "(unnamed)";
+          const ref = record(el, role || "control", { name: nm }, ox, oy, hiddenNow);
+          if (ref) out.push(`[@${ref} ${role || "control"} "${nm}"]`);
         }
-        return;
+        if (!containerRole && !hasClick) return;
       }
 
       // Same-origin iframe traversal
       if (tag === "iframe") {
         if (!inViewport(el, ox, oy, elWin)) return;
         try {
-          const iDoc = el.contentDocument;
+          const iDoc = sameOriginFrameDocument(el);
           const iWin = el.contentWindow;
           if (iDoc && iDoc.body) {
-            const r = el.getBoundingClientRect();
+            const offset = frameOffset(el);
             out.push("\n[iframe]");
-            walk(iDoc.body, ox + r.left, oy + r.top, iWin, hiddenNow);
+            walk(iDoc.body, ox + offset.x, oy + offset.y, iWin, hiddenNow);
             out.push("[/iframe]\n");
           }
         } catch (_) {
@@ -537,27 +609,34 @@ export class ZenAgentChild extends JSWindowActorChild {
     }
     const el = this._resolveTarget(target);
     const elWin = el.ownerDocument?.defaultView || win;
-    let r = el.getBoundingClientRect();
-    const vh = elWin.innerHeight || 800;
-    const vw = elWin.innerWidth || 1280;
-    if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) {
-      try {
-        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      } catch (_) {
-        el.scrollIntoView(true);
-      }
-      await this._nextFrame();
-      r = el.getBoundingClientRect();
+    const scrollIfNeeded = (element, frameWin, rect) => {
+      const vh = frameWin.innerHeight || 800;
+      const vw = frameWin.innerWidth || 1280;
+      const centerX = rect.left + rect.width / 2;
+      const centerY = rect.top + rect.height / 2;
+      if (centerY >= 0 && centerY < vh && centerX >= 0 && centerX < vw) return false;
+      element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      return true;
+    };
+    const frames = [];
+    let moved = scrollIfNeeded(el, elWin, clickRect(el, elWin));
+    for (let curWin = elWin; curWin !== win; curWin = curWin.parent) {
+      const frame = curWin.frameElement;
+      if (!frame) throw new Error("Cannot translate coordinates out of the target frame");
+      frames.push(frame);
+      moved = scrollIfNeeded(frame, curWin.parent, frame.getBoundingClientRect()) || moved;
     }
-    let x = r.left + Math.max(1, r.width / 2);
-    let y = r.top + Math.max(1, r.height / 2);
-    // If element is inside a same-origin iframe, translate to top frame coordinates
-    let curWin = elWin;
-    while (curWin && curWin !== win && curWin.frameElement) {
-      const fr = curWin.frameElement.getBoundingClientRect();
-      x += fr.left;
-      y += fr.top;
-      curWin = curWin.parent;
+    if (moved) {
+      await this._nextFrame();
+    }
+    const rect = clickRect(el, elWin);
+    if (!rect.width || !rect.height) throw new Error(`Target has no clickable rectangle: ${target}`);
+    let x = rect.left + rect.width / 2;
+    let y = rect.top + rect.height / 2;
+    for (const frame of frames) {
+      const offset = frameOffset(frame);
+      x += offset.x;
+      y += offset.y;
     }
     return { el, x: Math.round(x), y: Math.round(y), elWin };
   }
@@ -574,8 +653,11 @@ export class ZenAgentChild extends JSWindowActorChild {
       href: el?.href || null,
       trusted: true,
     };
+    if (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 10) throw new Error("clickCount must be an integer from 1 to 10");
     await wdEvent.synthesizeMouseAtPoint(x, y, { type: "mousemove", button: 0 }, win);
-    await wdEvent.synthesizeMouseAtPoint(x, y, { button, clickCount }, win);
+    for (let count = 1; count <= clickCount; count++) {
+      await wdEvent.synthesizeMouseAtPoint(x, y, { button, clickCount: count }, win);
+    }
     return meta;
   }
 
@@ -592,8 +674,11 @@ export class ZenAgentChild extends JSWindowActorChild {
     const { el, x, y, elWin } = await this._ensureVisibleAndCoords(target);
     if (!el) throw new Error("fill requires an element target (@ref or selector)");
 
-    await wdEvent.synthesizeMouseAtPoint(x, y, { type: "mousemove", button: 0 }, win);
-    await wdEvent.synthesizeMouseAtPoint(x, y, { button: 0, clickCount: 1 }, win);
+    const tag = el.tagName.toLowerCase();
+    if (tag !== "select") {
+      await wdEvent.synthesizeMouseAtPoint(x, y, { type: "mousemove", button: 0 }, win);
+      await wdEvent.synthesizeMouseAtPoint(x, y, { button: 0, clickCount: 1 }, win);
+    }
     try {
       el.focus();
     } catch (_) {}
@@ -601,10 +686,11 @@ export class ZenAgentChild extends JSWindowActorChild {
 
     const strVal = String(value ?? "");
     const sb = Cu.Sandbox(elWin, { sandboxPrototype: elWin, wantXrays: false });
-    sb.__targetEl = el.wrappedJSObject || el;
-    sb.__val = strVal;
-    sb.__clear = Boolean(clear);
-    Cu.evalInSandbox(
+    try {
+      sb.__targetEl = el.wrappedJSObject || el;
+      sb.__val = strVal;
+      sb.__clear = Boolean(clear);
+      Cu.evalInSandbox(
       `(() => {
         const el = __targetEl;
         const val = __val;
@@ -628,12 +714,13 @@ export class ZenAgentChild extends JSWindowActorChild {
           if (__clear) {
             try { document.execCommand('selectAll', false, null); } catch (_) {}
           }
+          const deleting = __clear && val === '';
           const ok = (() => {
-            try { return document.execCommand('insertText', false, val); } catch (_) { return false; }
+            try { return document.execCommand(deleting ? 'delete' : 'insertText', false, deleting ? null : val); } catch (_) { return false; }
           })();
           if (!ok) {
             el.textContent = __clear ? val : (el.textContent + val);
-            el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: val, inputType: 'insertText' }));
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: deleting ? null : val, inputType: deleting ? 'deleteContentBackward' : 'insertText' }));
           }
           return;
         }
@@ -645,32 +732,41 @@ export class ZenAgentChild extends JSWindowActorChild {
         el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: val, inputType: 'insertText' }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
       })()`,
-      sb
-    );
+        sb
+      );
+    } finally {
+      Cu.nukeSandbox(sb);
+    }
 
     if (submit) {
-      await this._press({ key: "Enter" });
+      wdEvent.sendKeys(WD_KEY_CHAR.Enter, elWin);
     }
     await this._nextFrame();
     return {
       ok: true,
-      tag: el.tagName.toLowerCase(),
+      tag,
       value: el.type === "password" ? "•••" : String(el.value ?? el.textContent ?? "").slice(0, 120),
     };
   }
 
-  async _press({ key }) {
-    const win = this.contentWindow;
+  _keyboardWindow(target) {
+    if (target == null) return this.contentWindow;
+    const element = this._resolveTarget(target);
+    element.focus();
+    return element.ownerDocument.defaultView;
+  }
+
+  async _press({ key, target }) {
     const ch = WD_KEY_CHAR[key] ?? (typeof key === "string" && key.length === 1 ? key : null);
     if (!ch) throw new Error(`Unsupported key: ${key}`);
-    wdEvent.sendKeys(ch, win);
+    wdEvent.sendKeys(ch, this._keyboardWindow(target));
     await this._nextFrame();
     return { ok: true, key };
   }
 
-  async _type({ text }) {
+  async _type({ text, target }) {
     const s = String(text ?? "");
-    wdEvent.sendKeys(s, this.contentWindow);
+    wdEvent.sendKeys(s, this._keyboardWindow(target));
     await this._nextFrame();
     return { ok: true, length: s.length };
   }
@@ -680,6 +776,8 @@ export class ZenAgentChild extends JSWindowActorChild {
     if (target) {
       const el = this._resolveTarget(target);
       if (by !== null) el.scrollTop += Number(by);
+      else if (to === "top") el.scrollTop = 0;
+      else if (to === "bottom") el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
       else if (to !== null) el.scrollTop = Number(to);
       else if (y !== null) el.scrollTop = Number(y);
       await this._nextFrame();
@@ -700,14 +798,26 @@ export class ZenAgentChild extends JSWindowActorChild {
     return { ok: true, ...this._getPageInfo() };
   }
 
-  async _eval({ expr }) {
+  async _eval({ expr, timeoutMs = 5000 }) {
     const win = this.contentWindow;
     const sb = Cu.Sandbox(win, { sandboxPrototype: win, wantXrays: false });
-    let val = Cu.evalInSandbox(expr, sb);
-    if (val && typeof val === "object" && typeof val.then === "function") {
-      val = await val;
+    let timer;
+    const timeout = Number.isFinite(timeoutMs) ? Math.max(1, Math.min(30000, timeoutMs)) : 5000;
+    try {
+      let val = Cu.evalInSandbox(expr, sb);
+      if (val && typeof val.then === "function") {
+        val = await Promise.race([
+          val,
+          new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`Evaluation timed out after ${timeout}ms`)), timeout);
+          }),
+        ]);
+      }
+      return { ok: true, value: safeClone(val) };
+    } finally {
+      clearTimeout(timer);
+      Cu.nukeSandbox(sb);
     }
-    return { ok: true, value: safeClone(val) };
   }
 
   async _waitFor({ selector = null, expr = null, timeoutMs = 15000, pollMs = 120 }) {
@@ -717,12 +827,12 @@ export class ZenAgentChild extends JSWindowActorChild {
         const el = this._deepQuerySelector(this.document, selector);
         if (el) return { ok: true, found: true };
       } else if (expr) {
-        const res = await this._eval({ expr });
+        const res = await this._eval({ expr, timeoutMs: Math.min(5000, deadline - Date.now()) });
         if (res.value) return { ok: true, found: true, value: res.value };
       } else {
         return { ok: true, found: true };
       }
-      await new Promise((r) => this.contentWindow.setTimeout(r, pollMs));
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(pollMs, deadline - Date.now()))));
     }
     throw new Error(`waitFor timed out after ${timeoutMs}ms (${selector || expr})`);
   }
@@ -736,6 +846,8 @@ export class ZenAgentChild extends JSWindowActorChild {
         return this._getPageInfo();
       case "ZenAgent:Scan":
         return this._scan(data);
+      case "ZenAgent:VisibleSubframes":
+        return this._visibleSubframeIds(data);
       case "ZenAgent:ReaderArticle":
         return this._readerArticle();
       case "ZenAgent:Click":

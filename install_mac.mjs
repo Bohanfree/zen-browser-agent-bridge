@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSy
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertNoAutoConfigConflict } from "./install-checks.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_SRC = join(HERE, "bridge");
@@ -74,6 +75,8 @@ const resDir = findZenResourcesDir();
 console.log("Zen Browser Resources dir:", resDir);
 
 const prefDir = join(resDir, "defaults", "pref");
+assertNoAutoConfigConflict(prefDir);
+console.warn("macOS: adding resources to Zen.app can affect code-signature verification and Gatekeeper. Keep the original app available for rollback.");
 mkdirSync(prefDir, { recursive: true });
 copyFileSync(
   join(BRIDGE_SRC, "defaults", "pref", "zen-agent-prefs.js"),

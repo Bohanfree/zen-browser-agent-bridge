@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSy
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertNoAutoConfigConflict } from "./install-checks.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE_SRC = join(HERE, "bridge");
@@ -68,6 +69,7 @@ const zenDir = findZenDir();
 console.log("Zen Browser dir:", zenDir);
 
 const prefDir = join(zenDir, "defaults", "pref");
+assertNoAutoConfigConflict(prefDir);
 mkdirSync(prefDir, { recursive: true });
 copyFileSync(
   join(BRIDGE_SRC, "defaults", "pref", "zen-agent-prefs.js"),
