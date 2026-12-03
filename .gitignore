@@ -1,0 +1,6 @@
+.DS_Store
+Thumbs.db
+node_modules/
+*.log
+.zen-browser-patch-manifest.json
+.zen-agent-bridge/

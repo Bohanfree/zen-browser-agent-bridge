@@ -1,0 +1,138 @@
+# Zen Browser Agent Bridge
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+A **lossless, local privileged AI automation & tab-organization bridge** for **[Zen Browser](https://zen-browser.app/)** (Firefox / Gecko), tested on **Zen `1.24.3b` / Gecko `160.0.1`** on both Windows and macOS.
+
+- **Zero binary patching**: Never modifies `zen.exe`, `Zen.app` binaries, or `omni.ja`.
+- **Zero WebDriver fingerprint**: No `--remote-debugging-port`, no Marionette/Remote Agent, `navigator.webdriver === false`.
+- **Native Zen integration**: Ephemeral background `🤖 Agent` Workspaces (never steals your active workspace), native `<zen-folder>` & `<tab-group>` organization, cross-workspace tab/folder moves, pinning, and memory unloading.
+- **Token-saving viewport snapshots**: Fission-native `JSWindowActor` scans only the current viewport (including Shadow DOM and cross-origin iframes) with compact `@ref` tags and true `event.isTrusted === true` Gecko input events.
+- **Human-in-the-loop takeover pill**: Floating bottom-right status pill lets you click **Take Over (`接管`)** at any time to immediately block all agent mutations until you hand control back.
+- **Ready-to-use Agent Skill**: Ships with `skill/` (`SKILL.md`, single-script heredoc `runner.mjs`, ergonomic `helpers.mjs`, plus Phi-compatible `TabGroup` adapters) and installs cleanly into `.agents`, `.codex`, `.claude`, `.pi`, and `.gemini/antigravity` skill directories.
+
+---
+
+## Architecture
+
+1. **Mozilla AutoConfig Bootstrap (`bridge/defaults/pref/zen-agent-prefs.js` + `bridge/zen-agent-config.js`)**
+   - Maps `resource://zen-agent/` and registers a Fission-native `JSWindowActor` (`ZenAgentParent` / `ZenAgentChild`) at `final-ui-startup`.
+2. **Local Authenticated JSON-RPC Server (`bridge/zen-agent/ZenAgentServer.sys.mjs`)**
+   - Uses Gecko's built-in `httpd.sys.mjs` on `127.0.0.1:19222` (falls back to an ephemeral port if occupied).
+   - Generates a fresh 32-byte random Bearer token on every browser launch and writes it (`0600`) to `~/.zen-agent-bridge/bridge.json`.
+   - Handles headless/monitor-off startup cleanly via idempotent `gBrowserInit._delayedStartup()`.
+3. **Content Process Actor (`bridge/zen-agent/ZenAgentChild.sys.mjs`)**
+   - Runs directly inside each content process for Shadow DOM, same-origin iframes, and cross-origin OOPIFs.
+   - Provides `viewportSnapshot()`, `observe()`, `readerArticle()`, compositor screenshots (`Capture.sys.mjs`), and native `isTrusted: true` events (`Event.sys.mjs`) without grabbing the OS physical mouse cursor.
+4. **Agent Skill (`skill/`)**
+   - Single-process heredoc batch runner (`scripts/runner.mjs`) that preloads all helpers globally and automatically cleans up bridge-created ephemeral workspaces on exit (while never auto-deleting pre-existing user workspaces).
+
+---
+
+## Installation
+
+Requires **Node.js >= 18** and **Zen Browser** installed.
+
+### Windows
+```powershell
+git clone https://github.com/Bohanfree/zen-browser-agent-bridge.git
+cd zen-browser-agent-bridge
+node install_win.mjs
+# Optional custom install path:
+# node install_win.mjs --zen-dir "D:\Program Files\Zen Browser"
+```
+
+### macOS
+```bash
+git clone https://github.com/Bohanfree/zen-browser-agent-bridge.git
+cd zen-browser-agent-bridge
+node install_mac.mjs
+# Optional custom app path:
+# node install_mac.mjs --zen-dir "/Applications/Zen.app"
+```
+
+Restart Zen Browser after installing. Verify the bridge is live:
+```bash
+curl http://127.0.0.1:19222/health
+```
+
+> **Note on Zen Browser updates**: When Zen replaces its application bundle/directory during an update, your profile, bookmarks, cookies, and workspaces remain untouched, while the bridge files in the app directory may be cleared. Re-run `node install_mac.mjs` or `node install_win.mjs` and restart Zen to restore it.
+
+---
+
+## Quick Usage
+
+### Browse in an isolated background Agent Workspace
+**macOS / Linux / Git Bash:**
+```bash
+node "$HOME/.agents/skills/zen-browser/scripts/runner.mjs" <<'EOF'
+await enterWorkspace('Agent', { create: true, switchTo: false })
+await openTab('https://developer.mozilla.org/en-US/docs/Web/JavaScript')
+console.log(await viewportSnapshot())
+EOF
+```
+
+**Windows PowerShell:**
+```powershell
+@'
+await enterWorkspace('Agent', { create: true, switchTo: false })
+await openTab('https://developer.mozilla.org/en-US/docs/Web/JavaScript')
+console.log(await viewportSnapshot())
+'@ | node "$env:USERPROFILE\.agents\skills\zen-browser\scripts\runner.mjs"
+```
+
+### Organize existing tabs & Zen Folders in-place
+```bash
+node "$HOME/.agents/skills/zen-browser/scripts/runner.mjs" <<'EOF'
+const { workspaces } = await listWorkspaces()
+const { tabs } = await listTabs()
+const { folders } = await listFolders()
+console.log({ workspaces: workspaces.length, tabs: tabs.length, folders: folders.length })
+
+// Example: create a Zen sidebar folder, nest a subfolder, or unload to save RAM
+// const parent = await createFolder('Research', [tabId1, tabId2], { workspaceId })
+// const child = await createFolder('Docs', [tabId3], { parentFolderId: parent.folderId })
+// await unloadFolder(parent.folderId)
+EOF
+```
+
+---
+
+## Available Helper APIs
+
+- **Workspaces**: `listWorkspaces()`, `enterWorkspace(name, { create, switchTo, icon, autoClose })`, `switchWorkspace(nameOrUuid)`, `complete({ workspaceId, keepWorkspace })`, `keepWorkspace()`, `removeWorkspace(nameOrUuid)`
+- **Tabs**: `openTab(url, { workspaceId, active, waitLoad })`, `listTabs({ workspaceId, includeEssentials })`, `selectTab(tabId, { activate })`, `closeTab(tabId)`, `moveTabsToWorkspace(tabIds, workspace, { includeEssentials })`, `pinTab(tabIds)`, `unpinTab(tabIds, { includeEssentials })`, `unloadTabs(tabIds)`
+- **Zen Folders & Tab Groups**: `listFolders({ workspaceId, includeTabGroups })`, `createFolder(label, tabIds, { workspaceId, parentFolderId, collapsed, kind, color, includeEssentials })`, `updateFolder(folderId, { label, collapsed, color })`, `addTabsToFolder(folderId, tabIds, { includeEssentials })`, `removeTabsFromFolder(tabIds, { unpin, includeEssentials })`, `moveFolderToWorkspace(folderId, workspace, { switchTo })`, `ungroupFolder(folderId, { unpin })`, `deleteFolder(folderId)`, `unloadFolder(folderId, { collapse })`
+- **Phi-compatible Adapters**: `listTabGroups({ space })`, `createTabGroup(tabIds, { title, color, space })`, `updateTabGroup`, `addTabsToGroup`, `removeTabsFromGroup`, `ungroupTabGroup`, `closeTabGroup`
+- **Reading & Interaction**: `viewportSnapshot()`, `observe()`, `readerArticle()`, `pageInfo()`, `click()`, `hover()`, `fill()`, `press()`, `type()`, `scroll()`, `navigate()`, `back()`, `forward()`, `reload()`, `waitFor()`, `evalInPage()`, `screenshot()`, `setOwnership('user' | 'agent')`, `hidePill()`
+
+---
+
+## Security & Safety Boundaries
+
+- Listens strictly on loopback (`127.0.0.1`) with a per-launch 256-bit Bearer token stored at `~/.zen-agent-bridge/bridge.json` (`0600`).
+- **Pre-existing user workspaces** are never auto-deleted by ephemeral cleanup (only workspaces created by the bridge are eligible).
+- **Zen Essentials** are protected by default during tab/folder moves and unpinning unless the caller explicitly opts in with `{ includeEssentials: true }`.
+- **CAPTCHA / Login boundary**: When a page presents a CAPTCHA or login gate, hand control to the user (`setOwnership('user')`) via the takeover pill; never attempt to solve or bypass anti-bot gates.
+
+---
+
+## Lossless Rollback / Uninstall
+
+Each installation records a `.zen-browser-patch-manifest.json` file. Uninstalling removes **only** patch-owned files and preserves any user-added files:
+
+```powershell
+# Windows
+node uninstall_win.mjs
+```
+
+```bash
+# macOS
+node uninstall_mac.mjs
+```
+
+---
+
+## License
+
+[MIT](LICENSE)
